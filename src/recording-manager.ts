@@ -42,7 +42,7 @@ export class RecordingManager {
     this.stallUnsub = chainlinkPriceFeed.onAssetStall((asset) => {
       logService.warn(
         "chainlink",
-        `${asset.toUpperCase()} price stalled — resuming RTDS socket`,
+        `${asset.toUpperCase()} price stalled — resuming PolyBolt socket`,
       );
       chainlinkPriceFeed.resumeSocket();
     });
@@ -59,7 +59,7 @@ export class RecordingManager {
   /**
    * Resume dead sockets. Never invent ticks or discard the in-progress window.
    * - Full silence: resume both sockets.
-   * - Chainlink-only silence: resume RTDS.
+   * - Chainlink-only silence: resume PolyBolt.
    * - CLOB-only silence: resume market WS and re-subscribe tokens.
    */
   private async checkRecordingHealth(): Promise<void> {
@@ -109,7 +109,7 @@ export class RecordingManager {
         const labels = chainlinkSilence.map((r) => r.getSeries()).join(", ");
         logService.warn(
           "recorder",
-          `Chainlink silence on ${labels} — resuming RTDS socket`,
+          `Chainlink silence on ${labels} — resuming PolyBolt socket`,
         );
         RecordingManager.resumeChainlinkSocket();
       }

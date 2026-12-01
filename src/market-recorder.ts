@@ -561,9 +561,7 @@ export class MarketRecorder {
       tick.assetPrice = roundTo4(this.assetPrices.assetPrice);
     }
     const { asset } = parseMarketSeries(this.market._id);
-    const twap30 = this.chainlinkAverage(asset, 30, tMs);
     const twap60 = this.chainlinkAverage(asset, 60, tMs);
-    if (twap30 != null) tick.twap30 = twap30;
     if (twap60 != null) tick.twap60 = twap60;
     if (this.assetPrices.prevCloseAsset != null) {
       tick.prevCloseAsset = roundTo4(this.assetPrices.prevCloseAsset);
@@ -654,23 +652,12 @@ export class MarketRecorder {
     return true;
   }
 
-  /** Snap official 30s/60s TWAP and first Chainlink once each; persist if anything new. */
+  /** Snap official 60s TWAP and first Chainlink once each; persist if anything new. */
   private latchOpenPtbs(): void {
     if (!this.activeWindow || !this.headerReady) return;
     const { asset } = parseMarketSeries(this.market._id);
     let changed = false;
 
-    if (this.activeWindow.ptbTwap30 == null) {
-      const twap30 = chainlinkPriceFeed.getLiveTwap(asset, 30, {
-        maxAgeMs: OPEN_TWAP_MAX_AGE_MS,
-      });
-      const value = roundPolymarketAssetPriceMaybe(twap30?.value);
-      if (value != null) {
-        this.activeWindow.ptbTwap30 = value;
-        changed = true;
-        logService.info("recorder", `30s TWAP PTB for ${this.market._id} @ ${value}`);
-      }
-    }
     if (this.activeWindow.ptbTwap60 == null) {
       const twap60 = chainlinkPriceFeed.getLiveTwap(asset, 60, {
         maxAgeMs: OPEN_TWAP_MAX_AGE_MS,

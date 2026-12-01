@@ -19,10 +19,15 @@ const ptbModeByUser = new Map<string, PtbPriceMode>();
 
 export function normalizeAssetPriceMode(raw: unknown): AssetPriceMode {
   const value = String(raw ?? "").trim().toLowerCase();
-  if (value === "twap30" || value === "30" || value === "twap_30") return "twap30";
   if (value === "twap60" || value === "60" || value === "twap_60") return "twap60";
-  // Legacy Match Polymarket (series-based 30s/60s) → keep an average; 30s is global.
-  if (value === "twap") return "twap30";
+  if (
+    value === "twap30" ||
+    value === "30" ||
+    value === "twap_30" ||
+    value === "twap"
+  ) {
+    return "twap60";
+  }
   return "raw";
 }
 
@@ -47,8 +52,8 @@ export function peekAssetPriceMode(userId?: string | null): AssetPriceMode {
 export function normalizePtbPriceMode(raw: unknown): PtbPriceMode {
   const value = String(raw ?? "").trim().toLowerCase();
   if (value === "chainlink" || value === "chainlink-rtds") return "chainlink";
-  if (value === "twap30" || value === "30" || value === "twap_30") return "twap30";
   if (value === "twap60" || value === "60" || value === "twap_60") return "twap60";
+  if (value === "twap30" || value === "30" || value === "twap_30") return "twap60";
   return "chainlink-rest";
 }
 

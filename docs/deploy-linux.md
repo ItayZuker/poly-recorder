@@ -118,8 +118,7 @@ A healthy first minute looks like this (order may vary slightly):
 [recorder] Recording started for btc-5m            <- printed twice per market with Recording = On in Mongo
 [clob] WebSocket connected
 [recorder] Window started 09:35:00 for btc-5m
-[recorder] Chainlink PTB for btc-5m @ 64123.45     <- first proof the Chainlink RTDS socket is delivering prices
-[recorder] 30s TWAP PTB for btc-5m @ 64120.10
+[recorder] Chainlink PTB for btc-5m @ 64123.45     <- first proof the Chainlink PolyBolt socket is delivering prices
 [recorder] 60s TWAP PTB for btc-5m @ 64118.70
 ```
 

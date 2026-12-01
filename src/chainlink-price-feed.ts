@@ -1,9 +1,14 @@
 import { computeTwapAt } from "./asset-price-mode.js";
+import { loadPolymarketCredentials, type PolymarketCredentials } from "./db/polymarket-credentials.js";
+import { logService } from "./log-service.js";
 import { roundPolymarketAssetPrice } from "./polymarket-display-price.js";
 
-const RTDS_URL = "wss://ws-live-data.polymarket.com";
-const PING_INTERVAL_MS = 5_000;
-/** Whole-socket silence (no crypto_prices messages at all). */
+const POLYBOLT_URL = "wss://ws-live-v2.polymarket.com/ws";
+/** Auth must complete before subscribe. Past this, reconnect. */
+const AUTH_TIMEOUT_MS = 10_000;
+/** Two channels per asset. Stay under PolyBolt's 64-subscription cap. */
+const SUBSCRIBE_BATCH = 32;
+/** Whole-socket silence (no raw Chainlink messages at all). */
 const CONNECTION_STALL_TIMEOUT_MS = 45_000;
 /** Per-asset silence — BTC can freeze while ETH/SOL still keep the socket alive. */
 const ASSET_STALL_TIMEOUT_MS = 20_000;
@@ -17,25 +22,16 @@ const BOUNDARY_TIMER_OFFSET_MS = 80;
 const WINDOW_DURATIONS_SEC = [300, 900] as const;
 const TRACKED_ASSETS = ["btc", "eth", "sol"] as const;
 
-const CHAINLINK_SYMBOL_BY_ASSET: Record<string, string> = {
-  btc: "btc/usd",
-  eth: "eth/usd",
-  sol: "sol/usd",
-};
-
-const TWAP_TOPIC_BY_WINDOW: Record<30 | 60, string> = {
-  30: "crypto_prices_twap_thirty",
-  60: "crypto_prices_twap_sixty",
-};
-
-const TWAP_WINDOW_BY_TOPIC: Record<string, 30 | 60> = {
-  crypto_prices_twap_thirty: 30,
-  crypto_prices_twap_sixty: 60,
-};
-
-const ASSET_BY_CHAINLINK_SYMBOL = Object.fromEntries(
-  Object.entries(CHAINLINK_SYMBOL_BY_ASSET).map(([asset, symbol]) => [symbol, asset]),
-);
+/** `btc/usd` (REST fallback) and `btcusd` (PolyBolt), limited to tracked assets. */
+function assetFromPriceSymbol(symbol: string | undefined): string | null {
+  if (!symbol) return null;
+  const normalized = symbol.trim().toLowerCase();
+  const slash = normalized.match(/^([a-z]+)\/usd$/);
+  const compact = normalized.match(/^([a-z]+)usd$/);
+  const asset = slash?.[1] ?? compact?.[1] ?? null;
+  if (!asset || !TRACKED_ASSETS.includes(asset as (typeof TRACKED_ASSETS)[number])) return null;
+  return asset;
+}
 
 interface PriceEntry {
   value: number;
@@ -57,13 +53,22 @@ export class ChainlinkPriceFeed {
   private windowCloses = new Map<string, number>();
   private boundaryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private boundaryCaptureDeltaMs = new Map<string, number>();
-  private pingTimer: ReturnType<typeof setInterval> | null = null;
   private stallTimer: ReturnType<typeof setInterval> | null = null;
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private authed = false;
+  private subscribedAssets = new Set<string>();
+  /** Missing credentials or a rejected auth. Cleared only by process restart. */
+  private credentialsHold = false;
+  private missingCredsLogged = false;
+  private drainingReconnects = 0;
+  private subscribeRid = 0;
+  private connectGeneration = 0;
+  private activeCreds: PolymarketCredentials | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMessageAtMs = 0;
-  /** Raw `crypto_prices_chainlink` only — TWAP must not keep the socket “alive”. */
+  /** Raw `price.crypto` only — TWAP must not keep the socket alive. */
   private lastRawChainlinkAtMs = 0;
-  /** Per-asset raw RTDS receipt — REST fallback must not count as alive. */
+  /** Per-asset raw PolyBolt receipt — REST fallback must not count as alive. */
   private lastRtdsAtMs = new Map<string, number>();
   private connectedAtMs = 0;
   private started = false;
@@ -135,7 +140,7 @@ export class ChainlinkPriceFeed {
     return entry;
   }
 
-  /** Homemade rolling TWAP from raw RTDS ticks — fallback when the official feed is quiet. */
+  /** Homemade rolling average from raw Chainlink ticks — fallback when the official 60s feed is quiet. */
   getComputedTwap(
     asset: string,
     windowSec: 30 | 60,
@@ -154,7 +159,7 @@ export class ChainlinkPriceFeed {
     return this.getLiveTwap(asset, windowSec)?.value ?? this.getComputedTwap(asset, windowSec, atMs);
   }
 
-  /** True when we have a recent tick for this asset (RTDS or REST fallback). */
+  /** True when we have a recent tick for this asset (PolyBolt or REST fallback). */
   isAssetFresh(asset: string, maxAgeMs = ASSET_STALL_TIMEOUT_MS): boolean {
     return this.getLivePrice(asset, { maxAgeMs }) != null;
   }
@@ -394,9 +399,9 @@ export class ChainlinkPriceFeed {
     symbol: string | undefined,
     value: unknown,
     timestampMs: unknown,
+    options?: { quiet?: boolean },
   ): void {
-    if (!symbol) return;
-    const asset = ASSET_BY_CHAINLINK_SYMBOL[symbol.toLowerCase()];
+    const asset = assetFromPriceSymbol(symbol);
     if (!asset) return;
 
     const parsedRaw = typeof value === "number" ? value : Number(value);
@@ -415,14 +420,17 @@ export class ChainlinkPriceFeed {
       timestampMs: ts,
       receivedAtMs: Date.now(),
     });
-    this.notifyTwapUpdate(asset, windowSec, ts);
+    if (!options?.quiet) this.notifyTwapUpdate(asset, windowSec, ts);
+  }
+
+  private clearAuthTimer(): void {
+    if (!this.authTimer) return;
+    clearTimeout(this.authTimer);
+    this.authTimer = null;
   }
 
   private clearTimers(): void {
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
+    this.clearAuthTimer();
     if (this.stallTimer) {
       clearInterval(this.stallTimer);
       this.stallTimer = null;
@@ -435,75 +443,125 @@ export class ChainlinkPriceFeed {
     this.closeWatchTimer = null;
   }
 
-  private scheduleReconnect(): void {
-    if (!this.started || this.reconnectTimer) return;
+  private scheduleReconnect(delayMs = RECONNECT_DELAY_MS): void {
+    if (!this.started || this.credentialsHold || this.reconnectTimer) return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, RECONNECT_DELAY_MS);
+    }, delayMs);
   }
 
   private connect(): void {
-    if (!this.started || this.connecting || this.ws) return;
+    if (!this.started || this.connecting || this.ws || this.credentialsHold) return;
     this.connecting = true;
+    const generation = ++this.connectGeneration;
+    void this.openSocket(generation);
+  }
 
+  private async openSocket(generation: number): Promise<void> {
+    let creds: PolymarketCredentials | null = null;
     try {
-      const ws = new WebSocket(RTDS_URL);
+      creds = await loadPolymarketCredentials();
+    } catch (err) {
+      this.connecting = false;
+      if (!this.started) return;
+      logService.warn("chainlink", `Polymarket credentials unreadable: ${String(err)}`);
+      this.scheduleReconnect();
+      return;
+    }
+    if (generation !== this.connectGeneration || !this.started || this.ws) {
+      this.connecting = false;
+      return;
+    }
+    if (!creds) {
+      this.connecting = false;
+      this.credentialsHold = true;
+      if (!this.missingCredsLogged) {
+        this.missingCredsLogged = true;
+        logService.warn(
+          "chainlink",
+          "Polymarket credentials incomplete — Chainlink feed idle until restart",
+        );
+      }
+      return;
+    }
+
+    this.activeCreds = creds;
+    try {
+      const ws = new WebSocket(POLYBOLT_URL);
       this.ws = ws;
+      this.authed = false;
+      this.subscribedAssets.clear();
 
       ws.addEventListener("open", () => {
+        if (this.ws !== ws) return;
         this.connecting = false;
         const now = Date.now();
         this.lastMessageAtMs = now;
         this.connectedAtMs = now;
         this.lastRawChainlinkAtMs = 0;
         this.assetsInStall.clear();
+        this.clearAuthTimer();
         ws.send(
           JSON.stringify({
-            action: "subscribe",
-            subscriptions: [
-              {
-                topic: "crypto_prices_chainlink",
-                type: "*",
-                filters: "",
-              },
-              {
-                topic: TWAP_TOPIC_BY_WINDOW[30],
-                type: "update",
-                filters: "",
-              },
-              {
-                topic: TWAP_TOPIC_BY_WINDOW[60],
-                type: "update",
-                filters: "",
-              },
-            ],
+            op: "auth",
+            rid: "a1",
+            auth: {
+              apiKey: creds.apiKey,
+              secret: creds.secret,
+              passphrase: creds.passphrase,
+            },
+            chainlink_api_key: creds.chainlinkApiKey,
           }),
         );
-        this.clearTimers();
-        this.pingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send("PING");
-          }
-        }, PING_INTERVAL_MS);
+        this.authTimer = setTimeout(() => {
+          if (this.ws !== ws || this.authed) return;
+          this.forceReconnect();
+        }, AUTH_TIMEOUT_MS);
         this.stallTimer = setInterval(() => {
           this.checkStalls();
         }, STALL_CHECK_INTERVAL_MS);
       });
 
       ws.addEventListener("message", (event: MessageEvent) => {
+        if (this.ws !== ws) return;
         const raw = typeof event.data === "string" ? event.data : String(event.data);
         if (!raw || raw === "PONG" || raw === "PING") return;
         this.lastMessageAtMs = Date.now();
         this.handleMessage(raw);
       });
 
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (event: CloseEvent) => {
+        if (this.ws !== ws) return;
         this.clearCloseWatch();
         this.tearingDown = false;
         this.ws = null;
         this.connecting = false;
+        this.authed = false;
+        this.subscribedAssets.clear();
         this.clearTimers();
+        const code = event.code;
+        const alreadyHeld = this.credentialsHold;
+        if (alreadyHeld || code === 4001 || code === 4008) {
+          this.credentialsHold = true;
+          if (!alreadyHeld) {
+            logService.warn(
+              "chainlink",
+              `PolyBolt closed ${code || "auth"} — Chainlink feed idle until restart`,
+            );
+          }
+          return;
+        }
+        if (code === 4003) {
+          if (this.drainingReconnects >= 1) {
+            this.credentialsHold = true;
+            logService.warn("chainlink", "PolyBolt draining — Chainlink feed idle until restart");
+            return;
+          }
+          this.drainingReconnects += 1;
+          this.scheduleReconnect(500 + Math.floor(Math.random() * 1_500));
+          return;
+        }
         this.scheduleReconnect();
       });
 
@@ -516,7 +574,38 @@ export class ChainlinkPriceFeed {
     }
   }
 
+  private sendSubscriptions(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.authed) return;
+    const pending = TRACKED_ASSETS.filter((asset) => !this.subscribedAssets.has(asset));
+    if (pending.length === 0) return;
+    const subscriptions: Array<{ channel: string; filter: Record<string, string | number> }> = [];
+    for (const asset of pending) {
+      const symbol = `${asset}usd`;
+      subscriptions.push({
+        channel: "price.crypto",
+        filter: { symbol, provider: "chainlink" },
+      });
+      subscriptions.push({
+        channel: "price.crypto.twap",
+        filter: { symbol, window_seconds: 60, provider: "chainlink" },
+      });
+      this.subscribedAssets.add(asset);
+    }
+    for (let i = 0; i < subscriptions.length; i += SUBSCRIBE_BATCH) {
+      this.subscribeRid += 1;
+      ws.send(
+        JSON.stringify({
+          op: "subscribe",
+          rid: `s${this.subscribeRid}`,
+          subscriptions: subscriptions.slice(i, i + SUBSCRIBE_BATCH),
+        }),
+      );
+    }
+  }
+
   private checkStalls(): void {
+    if (this.credentialsHold || !this.authed) return;
     const now = Date.now();
     const stalledAssets: string[] = [];
     const connectedAt = this.connectedAtMs || now;
@@ -550,19 +639,16 @@ export class ChainlinkPriceFeed {
   }
 
   /**
-   * Inject Polymarket crypto-price close while RTDS is silent.
+   * Inject Polymarket crypto-price close while PolyBolt is silent.
    * Does not mark the raw socket alive — reconnect keeps trying.
    */
   ingestFallbackPrice(asset: string, value: number, timestampMs = Date.now()): void {
-    this.storePoint(
-      CHAINLINK_SYMBOL_BY_ASSET[asset.toLowerCase()],
-      value,
-      timestampMs,
-      { restFallback: true },
-    );
+    const key = asset.trim().toLowerCase();
+    if (!/^[a-z]+$/.test(key)) return;
+    this.storePoint(`${key}/usd`, value, timestampMs, { restFallback: true });
   }
 
-  /** Resume the RTDS socket after a drop or stall. Does not invent prices. */
+  /** Resume the PolyBolt socket after a drop or stall. Does not invent prices. */
   resumeSocket(): void {
     if (!this.started) {
       this.start();
@@ -571,9 +657,10 @@ export class ChainlinkPriceFeed {
     this.forceReconnect();
   }
 
-  /** Close and reschedule the RTDS socket (health watchdog / manual recovery). */
+  /** Close and reschedule the PolyBolt socket (health watchdog / manual recovery). */
   forceReconnect(): void {
-    if (this.tearingDown) return;
+    if (this.tearingDown || this.credentialsHold) return;
+    this.connectGeneration += 1;
     this.assetsInStall.clear();
     this.clearTimers();
     const ws = this.ws;
@@ -608,15 +695,47 @@ export class ChainlinkPriceFeed {
     }, CLOSE_WATCH_MS);
   }
 
+  private holdCredentials(reason: string): void {
+    this.credentialsHold = true;
+    logService.warn("chainlink", `${reason} — Chainlink feed idle until restart`);
+    const ws = this.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.close();
+      } catch {
+        // close handler finishes cleanup
+      }
+    }
+  }
+
+  private priceNumber(payload: {
+    value?: number | string;
+    full_accuracy_value?: number | string;
+  }): unknown {
+    if (payload.full_accuracy_value != null && payload.full_accuracy_value !== "") {
+      return payload.full_accuracy_value;
+    }
+    return payload.value;
+  }
+
   private handleMessage(raw: string): void {
     let message: {
-      topic?: string;
-      type?: string;
+      op?: string;
+      code?: string;
+      channel?: string;
+      snapshot?: boolean;
+      dropped?: number;
       payload?: {
         symbol?: string;
         value?: number | string;
+        full_accuracy_value?: number | string;
         timestamp?: number;
-        data?: Array<{ timestamp?: number; value?: number }>;
+        window_seconds?: number;
+        data?: Array<{
+          timestamp?: number;
+          value?: number | string;
+          full_accuracy_value?: number | string;
+        }>;
       };
     };
 
@@ -626,42 +745,82 @@ export class ChainlinkPriceFeed {
       return;
     }
 
-    const twapWindow = message.topic
-      ? TWAP_WINDOW_BY_TOPIC[message.topic]
-      : undefined;
-    if (twapWindow != null) {
-      this.storeTwapPoint(
-        twapWindow,
-        message.payload?.symbol,
-        message.payload?.value,
-        message.payload?.timestamp,
-      );
+    if (message.op === "authed") {
+      this.authed = true;
+      this.drainingReconnects = 0;
+      this.clearAuthTimer();
+      this.sendSubscriptions();
       return;
     }
-
-    if (message.topic !== "crypto_prices_chainlink") return;
+    if (message.op === "ping") {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ op: "pong" }));
+      }
+      return;
+    }
+    if (message.op === "error") {
+      const code = message.code ?? "error";
+      if (
+        code === "auth_required" ||
+        code === "chainlink_key_required" ||
+        code === "bad_auth" ||
+        code === "unauthorized"
+      ) {
+        this.holdCredentials(`PolyBolt ${code}`);
+        return;
+      }
+      logService.warn("chainlink", `PolyBolt ${code}`);
+      return;
+    }
+    if (message.op) return;
+    if (message.dropped != null && message.dropped > 0) {
+      logService.warn("chainlink", `PolyBolt dropped ${message.dropped} ${message.channel ?? "frames"}`);
+    }
 
     const payload = message.payload;
     if (!payload) return;
 
+    if (message.channel === "price.crypto.twap") {
+      if (payload.window_seconds != null && payload.window_seconds !== 60) return;
+      if (Array.isArray(payload.data)) {
+        const points = [...payload.data].sort(
+          (a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0),
+        );
+        for (let i = 0; i < points.length; i += 1) {
+          const point = points[i];
+          this.storeTwapPoint(60, payload.symbol, this.priceNumber(point), point.timestamp, {
+            quiet: i < points.length - 1,
+          });
+        }
+        return;
+      }
+      this.storeTwapPoint(60, payload.symbol, this.priceNumber(payload), payload.timestamp);
+      return;
+    }
+
+    if (message.channel !== "price.crypto") return;
+
     if (Array.isArray(payload.data)) {
-      for (const point of payload.data) {
-        this.storePoint(payload.symbol, point.value, point.timestamp);
+      const points = [...payload.data].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+      for (let i = 0; i < points.length; i += 1) {
+        const point = points[i];
+        this.storePoint(payload.symbol, this.priceNumber(point), point.timestamp, {
+          quiet: i < points.length - 1,
+        });
       }
       return;
     }
 
-    this.storePoint(payload.symbol, payload.value, payload.timestamp);
+    this.storePoint(payload.symbol, this.priceNumber(payload), payload.timestamp);
   }
 
   private storePoint(
     symbol: string | undefined,
     value: unknown,
     timestampMs: unknown,
-    options?: { restFallback?: boolean },
+    options?: { restFallback?: boolean; quiet?: boolean },
   ): void {
-    if (!symbol) return;
-    const asset = ASSET_BY_CHAINLINK_SYMBOL[symbol.toLowerCase()];
+    const asset = assetFromPriceSymbol(symbol);
     if (!asset) return;
 
     const parsedRaw = typeof value === "number" ? value : Number(value);
@@ -696,7 +855,7 @@ export class ChainlinkPriceFeed {
     this.tickHistory.set(asset, ticks);
 
     this.tryCaptureFromTick(asset, ts, parsedValue);
-    if (!options?.restFallback) {
+    if (!options?.restFallback && !options?.quiet) {
       this.notifyUpdate(asset, ts);
     }
   }
